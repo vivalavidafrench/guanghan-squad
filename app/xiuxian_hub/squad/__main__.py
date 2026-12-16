@@ -267,6 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(setup(store, team) if args.action == "setup" else run(store, team))
     except KeyboardInterrupt:
         return 130
+    except EOFError:
+        print("\n没有读到输入，先停在这里。再运行一次：sudo guanghan login")
+        return EXIT_NEEDS_LOGIN
 
 
 if __name__ == "__main__":

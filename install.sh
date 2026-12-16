@@ -130,8 +130,8 @@ main() {
   write_unit
   write_command
   systemctl daemon-reload
-  if ! state="$("$COMMAND" status 2>&1)"; then   # 第一次装，或者分工算法换了版本：要一份（新的）队伍口令
-    if [ -f "$APP/team.json" ]; then echo "${state##*$'\n'}"; else info "填队伍口令（带队或发口令的人私下给你的那一长串）"; fi
+  if ! "$COMMAND" status >"$NEW/state" 2>&1; then   # 第一次装，或者分工算法换了版本：要一份（新的）队伍口令
+    if [ -f "$APP/team.json" ]; then tail -n 1 "$NEW/state"; else info "填队伍口令（带队或发口令的人私下给你的那一长串）"; fi
     "$COMMAND" team <"$TTY" || die "还没填好队伍口令。拿到后运行：sudo guanghan team，再运行：sudo guanghan login"
   fi
   if [ -f "$DATA/login.session" ] && [ -f "$DATA/login.json" ]; then
