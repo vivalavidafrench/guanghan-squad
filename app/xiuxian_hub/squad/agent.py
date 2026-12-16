@@ -247,7 +247,7 @@ class Agent:
         name = find(self.heard)
         if not name and card.reply_to_msg_id:
             try:
-                name = find(await self.port.recent(card.chat_id, min_id=int(card.reply_to_msg_id) - 1, limit=50))
+                name = find(await self.port.recent(card.chat_id, min_id=int(card.reply_to_msg_id) - 1, limit=50, oldest_first=True))
             except Exception:  # noqa: BLE001 - 查不到就不跟
                 return ""
         return name
@@ -320,7 +320,7 @@ class Agent:
         if not run["roster"]:
             run["roster"] = gh.party_roster(await self._history(run), open_id=run["open_id"], captain=run["captain"], named=names)
         roster = {*run["roster"], *names}
-        if self.me not in roster and not run["asked"]:
+        if self.me not in roster and (not run["asked"] or len(roster) >= gh.MAX_PARTY):
             self.log("这一队已经出发，本号没赶上")
             if self.run is run:
                 self._end()

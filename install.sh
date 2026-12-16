@@ -45,7 +45,7 @@ place_files() {
   tar -xzf "$NEW/code.tar.gz" --strip-components=1 -C "$NEW/files" 2>/dev/null || die "下载的文件不完整，再运行一次"
   [ -f "$NEW/files/app/xiuxian_hub/squad/__main__.py" ] || die "下载的文件不完整，再运行一次"
 
-  id guanghan >/dev/null 2>&1 || useradd --system --home-dir /var/lib/guanghan --shell /usr/sbin/nologin guanghan
+  id guanghan >/dev/null 2>&1 || useradd --system -U --home-dir /var/lib/guanghan --shell /usr/sbin/nologin guanghan
   mkdir -p "$APP" "$(dirname "$UNIT")" "$(dirname "$COMMAND")"
   install -d -m 700 -o guanghan -g guanghan "$DATA"
   [ -x "$APP/venv/bin/python" ] || python3 -m venv "$APP/venv"
@@ -107,7 +107,15 @@ case "${1:-status}" in
     (cd "$APP/app" && "$APP/venv/bin/python" -m xiuxian_hub.squad team --team "$APP/team.json")
     chown root:guanghan "$APP/team.json"; chmod 640 "$APP/team.json"
     if [ -f "$DATA/login.session" ]; then systemctl restart guanghan; echo "已换上新队伍并重启"; fi ;;
-  login) systemctl stop guanghan; rm -f "$DATA"/login.session*; ask setup && systemctl enable --now guanghan && echo "已启动" ;;
+  login)
+    systemctl stop guanghan || true
+    rm -f "$DATA"/login.session*
+    rc=0
+    (cd "$APP/app" && "$APP/venv/bin/python" -m xiuxian_hub.squad setup --data "$DATA" --team "$APP/team.json") || rc=$?
+    chown -R guanghan:guanghan "$DATA" 2>/dev/null || true
+    chmod 700 "$DATA" 2>/dev/null || true
+    [ "$rc" -eq 0 ] || exit "$rc"
+    systemctl enable --now guanghan && echo "已启动" ;;
   uninstall)
     read -r -p "会删掉脚本和这台机器上的登录信息，输入 yes 继续：" sure
     [ "$sure" = yes ] || exit 1

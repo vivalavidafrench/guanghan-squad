@@ -168,9 +168,9 @@ _OPEN = re.compile(r"【广寒界[^】]*】")
 _SEGMENT = re.compile(r"第\s*([一二三1-3])\s*(?:/\s*[三3]\s*)?段|(?<!\d)([1-3])\s*/\s*3\s*段")
 _CLUE = re.compile(r"(?P<scent>[闻嗅]不[到见着][^，。；;！!\n]{0,6}香气?|(?:没有|没|并无|毫无|全无|不见|未见|无)[^，。；;！!、\n]{0,4}香气)"
                    r"|(?P<claw>(?:没有|没|并无|毫无|全无|不见|未见|无)[^，。；;！!、\n]{0,6}爪[印痕])")
-_WINDOW = re.compile(r"(?:(\d+)\s*分(?:钟)?(?:\s*(\d+)\s*秒)?|(\d+)\s*秒)")
+_WINDOW = re.compile(r"(?:(\d+)\s*(?:分钟|分(?=\s*\d+\s*秒))(?:\s*(\d+)\s*秒)?|(\d+)\s*秒)")
 _COUNT = re.compile(r"[（(]\s*(\d)\s*/\s*5[^）)\n]*[）)]")
-_CHILL = (re.compile(r"寒气[^\d+＋\n]{0,8}(\d)\s*/\s*4"), re.compile(r"寒气[^\d+＋满/\n]{0,6}(\d)(?!\s*[点/])"))
+_CHILL = (re.compile(r"寒气[^\d+＋\n]{0,8}(\d)\s*/\s*4"), re.compile(r"寒气[^\d+＋满/\n]{0,6}(\d)(?!\s*/)"))
 _INCENSE_TOTAL = re.compile(
     r"(?:已得|共得|已有|累计|合计|总共|带着|带回|带出|携)[^\d\n，。]{0,10}?(?:香[^\d\n，。]{0,4}(\d|[一两二三])\s*支"
     r"|(\d|[一两二三])\s*支[^\n，。]{0,6}香|香[^\d\n，。]{0,3}[x×*]\s*(\d))")
@@ -244,10 +244,11 @@ def is_relevant(text: object) -> bool:
 
 
 def _parse_window_seconds(body: str, default: int) -> int:
-    hits = _WINDOW.findall(body)
+    head = _without_rules(body) or body
+    hits = _WINDOW.findall(head) or _WINDOW.findall(body)
     if not hits:
         return default
-    mins, secs_after, secs_only = hits[-1]
+    mins, secs_after, secs_only = hits[0]
     if secs_only:
         return max(15, int(secs_only))
     return max(15, int(mins or 0) * 60 + int(secs_after or 0))
@@ -359,7 +360,7 @@ def parse_segment(text: object) -> dict[str, Any] | None:
 
 
 def parse_chill(text: object) -> int | None:
-    body = body_of(text)
+    body = re.sub(r"寒气[^\n。；;！!（）()]*?(?:满\s*4|达到\s*4|出界|离开|上限)[^\n。；;！!）)]*", "", body_of(text))
     for pattern in _CHILL:
         hits = pattern.findall(body)
         if hits:

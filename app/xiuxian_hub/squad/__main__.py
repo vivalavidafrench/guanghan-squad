@@ -137,18 +137,27 @@ async def server_offset(client: Any) -> float:
         return 0.0
 
 
+def _read_secret(prompt: str) -> str:
+    return getpass.getpass(prompt) if sys.stdin.isatty() else input(prompt)
+
+
 async def setup(store: Store, team: dict[str, Any]) -> int:
     login = store.read("login.json")
     if not login.get("api_id"):
         print("先到 https://my.telegram.org/apps 用自己的号登录，新建一个应用（名字随便填），把下面两项抄过来。")
-        login = {"api_id": input("api_id：").strip(), "api_hash": getpass.getpass("api_hash（输入时不显示）：").strip()}
+        api_id = input("api_id：").strip()
+        if not api_id.isdigit():
+            print("api_id 是一串数字，检查后再试。再运行一次：sudo guanghan login")
+            return EXIT_NEEDS_LOGIN
+        api_hash = _read_secret("api_hash（输入时不显示）：").strip()
+        login = {"api_id": api_id, "api_hash": api_hash}
         if not (login["api_id"].isdigit() and login["api_hash"]):
             print("api_id 是一串数字，api_hash 是一串字母和数字，两项都要填。再运行一次：sudo guanghan login")
             return EXIT_NEEDS_LOGIN
     client = make_client(store, login)
     try:
         await client.start(phone=lambda: input("手机号（带国家码，例如 +86…）："), code_callback=lambda: input("Telegram 发来的验证码："),
-                           password=lambda: getpass.getpass("两步验证密码（没设就不会问，输入时不显示）："))
+                           password=lambda: _read_secret("两步验证密码（没设就不会问，输入时不显示）："))
     except Exception as exc:  # noqa: BLE001 - 号码、验证码、api_id 抄错都走这里：说清楚，不甩一屏报错
         await client.disconnect()
         print(f"没登录成功：{exc or type(exc).__name__}\n再运行一次：sudo guanghan login")
