@@ -192,49 +192,52 @@ async def run(store: Store, team: dict[str, Any]) -> int:
         return EXIT_NEEDS_LOGIN
     client = make_client(store, login)
     await client.connect()
-    if not await client.is_user_authorized():
-        log("登录已失效：运行 sudo guanghan login")
-        return EXIT_NEEDS_LOGIN
-    me = clean_name((await client.get_me()).username)
-    port = TelegramPort(client, team)
-    missing = await port.resolve()
-    if problem := why_not(me, team) or ("" if port.peers else f"@{me} 没进队伍文件里的任何一个游戏群"):
-        log(problem)
-        return EXIT_BAD_TEAM
-    if missing:
-        log(f"没进这些游戏群，只看其余的：{'、'.join(missing)}")
-    offset = await server_offset(client)
-    if abs(offset) > 5:
-        log(f"本机时钟和 Telegram 差 {offset:+.0f} 秒，按 Telegram 的时间走")
-    agent = Agent(team, me, port, store, log=log, clock=lambda: time.time() + offset)
-
-    async def on_event(event: Any) -> None:
-        agent.feed(await port.convert(event.message))
-    client.add_event_handler(on_event, events.NewMessage(chats=port.chat_ids))
-    client.add_event_handler(on_event, events.MessageEdited(chats=port.chat_ids))
-    await agent.catch_up()
-    log(agent.summary())
-    checked = time.time()
-    while True:
-        try:
-            lost = not client.is_connected()
-            if lost:
-                log("和 Telegram 的连接断了，重连")
-                await client.connect()
-            if lost or time.time() - checked > LOGIN_CHECK:
-                checked = time.time()
-                if await client.get_me() is None:    # 在手机上踢掉了这台设备：停下来，不反复重试
-                    log("登录已失效：运行 sudo guanghan login")
-                    return EXIT_NEEDS_LOGIN
-            if lost:
-                await agent.catch_up()
-            await agent.tick()
-        except (AuthKeyError, UnauthorizedError):
+    try:
+        if not await client.is_user_authorized():
             log("登录已失效：运行 sudo guanghan login")
             return EXIT_NEEDS_LOGIN
-        except Exception as exc:  # noqa: BLE001 - 断线重连期间的错误不该退出
-            log(f"出错，稍后再试：{type(exc).__name__}: {exc}")
-        await asyncio.sleep(2)
+        me = clean_name((await client.get_me()).username)
+        port = TelegramPort(client, team)
+        missing = await port.resolve()
+        if problem := why_not(me, team) or ("" if port.peers else f"@{me} 没进队伍文件里的任何一个游戏群"):
+            log(problem)
+            return EXIT_BAD_TEAM
+        if missing:
+            log(f"没进这些游戏群，只看其余的：{'、'.join(missing)}")
+        offset = await server_offset(client)
+        if abs(offset) > 5:
+            log(f"本机时钟和 Telegram 差 {offset:+.0f} 秒，按 Telegram 的时间走")
+        agent = Agent(team, me, port, store, log=log, clock=lambda: time.time() + offset)
+
+        async def on_event(event: Any) -> None:
+            agent.feed(await port.convert(event.message))
+        client.add_event_handler(on_event, events.NewMessage(chats=port.chat_ids))
+        client.add_event_handler(on_event, events.MessageEdited(chats=port.chat_ids))
+        await agent.catch_up()
+        log(agent.summary())
+        checked = time.time()
+        while True:
+            try:
+                lost = not client.is_connected()
+                if lost:
+                    log("和 Telegram 的连接断了，重连")
+                    await client.connect()
+                if lost or time.time() - checked > LOGIN_CHECK:
+                    checked = time.time()
+                    if await client.get_me() is None:    # 在手机上踢掉了这台设备：停下来，不反复重试
+                        log("登录已失效：运行 sudo guanghan login")
+                        return EXIT_NEEDS_LOGIN
+                if lost:
+                    await agent.catch_up()
+                await agent.tick()
+            except (AuthKeyError, UnauthorizedError):
+                log("登录已失效：运行 sudo guanghan login")
+                return EXIT_NEEDS_LOGIN
+            except Exception as exc:  # noqa: BLE001 - 断线重连期间的错误不该退出
+                log(f"出错，稍后再试：{type(exc).__name__}: {exc}")
+            await asyncio.sleep(2)
+    finally:
+        await client.disconnect()
 
 
 def enter_team(path: Path) -> int:

@@ -117,6 +117,8 @@ class Agent:
         self.seen: set[tuple[int, int, int]] = set()
         self.followed: set[tuple[int, int, int]] = set()
         self.handled: set[tuple[int, int]] = set()
+        self._handled_order: deque[tuple[int, int]] = deque()
+        self._take_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self.tasks: set[asyncio.Task] = set()
         self.last_heard = 0.0                        # 这一局最近一次有动静
         self.last_any = clock()                      # 群里最近一次来消息
@@ -213,26 +215,45 @@ class Agent:
             await asyncio.sleep(self.POLL)
         return None
 
+    def _remember_handled(self, key: tuple[int, int]) -> None:
+        if key in self.handled:
+            return
+        self.handled.add(key)
+        self._handled_order.append(key)
+        while len(self._handled_order) > 500:
+            old = self._handled_order.popleft()
+            self.handled.discard(old)
+
     # ---- 进队 --------------------------------------------------------------------------------
     async def _take_up(self, card: Msg, captain: str, seconds: int = gh.GATHER_SECONDS) -> None:
-        if (card.chat_id, card.id) in self.handled:
+        ckey = (card.chat_id, card.id)
+        if ckey in self.handled:
             return
-        self.handled.add((card.chat_id, card.id))
-        if not captain:                              # 召集卡没写用户名：看它回的是谁的 .广寒界
-            captain = await self._asker_of(card)
-        if self.run is not None or (captain != self.me and captain not in self.team["captains"]):
-            return
-        if captain != self.me and self.clock() < self.declined.get(captain, 0.0):
-            return
-        if captain != self.me and self.left() <= 0:
-            self.log(f"{captain} 开局了，本号本周有奖次数已用完，不去")
-            return
-        self.run = {"chat": card.chat_id, "open_id": card.id, "call_id": int(card.reply_to_msg_id or 0),
-                    "opened_at": card.date or self.clock(), "gather_seconds": seconds, "captain": captain,
-                    "segment": 0, "chill": 0, "incense": 0, "gained": [], "roster": [], "kicked": [],
-                    "asked": captain == self.me}
-        self.followed.clear()
-        self.last_heard = 0.0                        # 下一次 tick 就翻一遍历史，接上召集卡之后已经发生的事
+        lock = self._take_locks.setdefault(ckey, asyncio.Lock())
+        try:
+            async with lock:
+                if ckey in self.handled or self.run is not None:
+                    return
+                if not captain:                              # 召集卡没写用户名：看它回的是谁的 .广寒界
+                    captain = await self._asker_of(card)
+                if captain:
+                    self._remember_handled(ckey)
+                if self.run is not None or not captain or (captain != self.me and captain not in self.team["captains"]):
+                    return
+                if captain != self.me and self.clock() < self.declined.get(captain, 0.0):
+                    return
+                if captain != self.me and self.left() <= 0:
+                    self.log(f"{captain} 开局了，本号本周有奖次数已用完，不去")
+                    return
+                self.run = {"chat": card.chat_id, "open_id": card.id, "call_id": int(card.reply_to_msg_id or 0),
+                            "opened_at": card.date or self.clock(), "gather_seconds": seconds, "captain": captain,
+                            "segment": 0, "chill": 0, "incense": 0, "gained": [], "roster": [], "kicked": [],
+                            "asked": captain == self.me}
+                self.followed.clear()
+                self.last_heard = 0.0                        # 下一次 tick 就翻一遍历史，接上召集卡之后已经发生的事
+        finally:
+            if not lock.locked():
+                self._take_locks.pop(ckey, None)
         if captain == self.me:
             self._day()["leads"] += 1
             self.log("本号开局，等队友入界")
@@ -293,9 +314,11 @@ class Agent:
             gh.note_progress(run, text)
             self._settle(settled)
             return
+        if not run["segment"] and run["captain"] == self.me and self.team["kick_strangers"] and gh.parse_join(text):
+            self._spawn(self._screen(run))
+        if names and not ours & set(names):
+            return                                   # 别队的进度或面板
         segment = gh.parse_segment(text)
-        if segment is not None and names and not ours & set(names):
-            return                                   # 别队的面板
         gh.note_progress(run, text)
         if segment is not None:
             number = segment["number"] or run["segment"] + 1
@@ -311,8 +334,6 @@ class Agent:
                 if day["fails"] >= self.MAX_FAILS:
                     day["done"] = "开了几次都没出发"
             self.run = None
-        elif not run["segment"] and run["captain"] == self.me and self.team["kick_strangers"] and gh.parse_join(text):
-            self._spawn(self._screen(run))
         self._save()
 
     async def _move(self, run: dict[str, Any], board: Msg, segment: dict[str, Any], number: int, names: list[str],
@@ -407,9 +428,14 @@ class Agent:
 
     async def _maybe_open(self) -> None:
         day, week, now = self._day(), self._week(), self.now()
-        turn = now - timedelta(seconds=self.CAPTAIN_GAP * self.team["captains"].index(self.me))
+        open_h, open_m = (int(x) for x in self.team["open_time"].split(":")[:2])
+        cut_h, cut_m = (int(x) for x in self.team["cutoff_time"].split(":")[:2])
+        open_at = now.replace(hour=open_h, minute=open_m, second=0, microsecond=0) + timedelta(
+            seconds=self.CAPTAIN_GAP * self.team["captains"].index(self.me)
+        )
+        cutoff_at = now.replace(hour=cut_h, minute=cut_m, second=0, microsecond=0)
         if (day["done"] or week["full"] or self.left() <= 0 or day["leads"] >= gh.DAILY_LEADS or self.clock() < day["after"]
-                or turn.strftime("%H:%M") < self.team["open_time"] or now.strftime("%H:%M") >= self.team["cutoff_time"]
+                or now < open_at or now >= cutoff_at
                 or gh.quiet_wait_seconds(now) is not None):
             return
         day["after"] = self.clock() + self.BUSY_RETRY
@@ -421,8 +447,8 @@ class Agent:
         if reply is None:                            # 召集卡也许单独贴在群里
             reply = next((m for m in self.heard if m.is_official and m.chat_id == chat_id and m.date >= started - 5
                           and (gh.parse_open(m.text) or {}).get("leader") == self.me), None)
-        if reply is not None and gh.parse_open(reply.text):
-            await self._take_up(reply, self.me)
+        if reply is not None and (parsed := gh.parse_open(reply.text)):
+            await self._take_up(reply, self.me, parsed["seconds"])
             return
         self._refused(gh.parse_refusal(reply.text) if reply else None, gh.body_of(reply.text)[:80] if reply else "没有回执")
 
