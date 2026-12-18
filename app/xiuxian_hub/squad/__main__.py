@@ -12,9 +12,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..games.expeditions import NAMES as SPIRIT_NAMES
 from .agent import Agent, Msg, check_team, clean_name, decode_team
 
 EXIT_NEEDS_LOGIN, EXIT_BAD_TEAM = 2, 3
+NO_SUMMON_CHAT = "这个号没进召集小群，灵界三本不会自动跟。进群后运行：sudo guanghan start"
 LOGIN_CHECK = 600.0             # 登录被踢掉时 Telegram 不会通知，隔一会儿自己问一次
 
 
@@ -54,6 +56,8 @@ def chat_ref(value: str) -> Any:
     text = value.strip()
     if re.fullmatch(r"-?\d+", text):
         return int(text)
+    if re.search(r"t\.me/(?:\+|joinchat/)", text):    # 邀请链接要整条交给 Telethon
+        return text
     return re.sub(r"^https?://t\.me/", "", text).split("/")[0]
 
 
@@ -66,9 +70,11 @@ class TelegramPort:
         self.official_ids = set(team["official_ids"])
         self.peers: dict[int, Any] = {}
         self.topics: dict[int, int] = {}
+        self.chat_ids: list[int] = []                # 游戏群
+        self.summon_id = 0                           # 召集小群：只听，不在里面说话
 
     @property
-    def chat_ids(self) -> list[int]:
+    def listen_ids(self) -> list[int]:
         return list(self.peers)
 
     async def resolve(self) -> list[str]:
@@ -84,8 +90,16 @@ class TelegramPort:
                 continue
             peer_id = int(utils.get_peer_id(entity))
             self.peers[peer_id] = await self.client.get_input_entity(entity)
+            self.chat_ids.append(peer_id)
             if index == 0 and self.team["topic_id"]:  # 只有主群分话题
                 self.topics[peer_id] = self.team["topic_id"]
+        if self.team["summon_chat"]:
+            try:
+                entity = await self.client.get_entity(chat_ref(self.team["summon_chat"]))
+                self.summon_id = int(utils.get_peer_id(entity))
+                self.peers.setdefault(self.summon_id, await self.client.get_input_entity(entity))
+            except Exception:  # noqa: BLE001 - 没进小群只影响灵界三本
+                self.summon_id = 0
         return missing
 
     async def convert(self, raw: Any) -> Msg:
@@ -96,11 +110,12 @@ class TelegramPort:
         name, sender_id = str(getattr(sender, "username", "") or ""), int(raw.sender_id or 0)
         official = sender_id in self.official_ids or bool(getattr(sender, "bot", False) and self.official.fullmatch(name))
         date = raw.date.timestamp() if raw.date else time.time()
-        edited = getattr(raw, "edit_date", None)
+        edited, reply = getattr(raw, "edit_date", None), raw.reply_to
+        topic = (getattr(reply, "reply_to_top_id", None) or getattr(reply, "reply_to_msg_id", None)) if getattr(reply, "forum_topic", False) else 0
         return Msg(
             id=int(raw.id), chat_id=int(raw.chat_id or 0), text=str(raw.raw_text or ""), sender_id=sender_id,
             sender_username=name, is_official=official, forwarded=raw.fwd_from is not None,
-            reply_to_msg_id=getattr(raw.reply_to, "reply_to_msg_id", None), date=date,
+            reply_to_msg_id=getattr(reply, "reply_to_msg_id", None), top_id=int(topic or 0), date=date,
             posted=edited.timestamp() if edited else date)
 
     async def send(self, chat_id: int, text: str, *, reply_to: int | None = None) -> int:
@@ -173,8 +188,10 @@ async def setup(store: Store, team: dict[str, Any]) -> int:
         missing = await port.resolve()
         if missing:
             print(f"这个号还没进这些游戏群：{'、'.join(missing)}。进群后运行：sudo guanghan start")
-        if not port.peers:
+        if not port.chat_ids:
             return EXIT_BAD_TEAM
+        if team["summon_chat"] and not port.summon_id:
+            print(NO_SUMMON_CHAT)
         print(Agent(team, me, port, store, log=log).summary())
         return 0
     finally:
@@ -199,11 +216,13 @@ async def run(store: Store, team: dict[str, Any]) -> int:
         me = clean_name((await client.get_me()).username)
         port = TelegramPort(client, team)
         missing = await port.resolve()
-        if problem := why_not(me, team) or ("" if port.peers else f"@{me} 没进队伍文件里的任何一个游戏群"):
+        if problem := why_not(me, team) or ("" if port.chat_ids else f"@{me} 没进队伍文件里的任何一个游戏群"):
             log(problem)
             return EXIT_BAD_TEAM
         if missing:
             log(f"没进这些游戏群，只看其余的：{'、'.join(missing)}")
+        if team["summon_chat"] and not port.summon_id:
+            log(NO_SUMMON_CHAT)
         offset = await server_offset(client)
         if abs(offset) > 5:
             log(f"本机时钟和 Telegram 差 {offset:+.0f} 秒，按 Telegram 的时间走")
@@ -211,8 +230,8 @@ async def run(store: Store, team: dict[str, Any]) -> int:
 
         async def on_event(event: Any) -> None:
             agent.feed(await port.convert(event.message))
-        client.add_event_handler(on_event, events.NewMessage(chats=port.chat_ids))
-        client.add_event_handler(on_event, events.MessageEdited(chats=port.chat_ids))
+        client.add_event_handler(on_event, events.NewMessage(chats=port.listen_ids))
+        client.add_event_handler(on_event, events.MessageEdited(chats=port.listen_ids))
         await agent.catch_up()
         log(agent.summary())
         checked = time.time()
@@ -257,7 +276,7 @@ def enter_team(path: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="guanghan", description="广寒界协同脚本")
+    parser = argparse.ArgumentParser(prog="guanghan", description="灵界副本协同脚本")
     parser.add_argument("action", choices=("team", "setup", "run", "status"))
     parser.add_argument("--data", type=Path, default=Path("data"))
     parser.add_argument("--team", required=True, type=Path)
@@ -273,7 +292,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "status":
         state = store.load()
         week, run_ = state.get("week") or {}, state.get("run")
-        print(f"本周有奖已用 {week.get('used', 0)}/2；" + (f"正在打 {run_['captain']} 的局，第 {run_['segment']}/3 段" if run_ else "现在没有局"))
+        room = (state.get("spirit") or {}).get("room")
+        print(f"本周有奖已用 {week.get('used', 0)}/2；" + (f"正在打 {run_['captain']} 的局，第 {run_['segment']}/3 段" if run_
+                                                           else f"正在跟 {room['captain']} 的{SPIRIT_NAMES[room['kind']]}" if room else "现在没有局"))
         return 0
     try:
         return asyncio.run(setup(store, team) if args.action == "setup" else run(store, team))

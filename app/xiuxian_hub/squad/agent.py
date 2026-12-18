@@ -1,5 +1,6 @@
 """广寒界协同脚本的核心：一台机器只管自己一个号，和队友之间不传任何暗号。
 
+灵界三本由小群点名触发，见 ``spirit.py``；下面说的都是广寒界。
 召集卡、``.入界`` 回执、路段面板在群里人人可见；每台机器用同一份 ``games/guanghan.py`` 算出同一份分工，
 各发各的 ``.探``。只听官方机器人的消息和名单里带队人的召集卡，队友或路人说的话一概不当指令。
 
@@ -21,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..games import guanghan as gh
+from .spirit import SpiritRun
 
 BEIJING = timezone(timedelta(hours=8))
 CODE_PREFIX = "GH1-"             # 队伍口令的开头，换编码方式时才改
@@ -36,6 +38,7 @@ class Msg:
     is_official: bool = False
     forwarded: bool = False
     reply_to_msg_id: int | None = None
+    top_id: int = 0              # 话题；不分话题的群是 0
     date: float = 0.0
     posted: float = 0.0          # 这一版内容贴出来的时刻（原地编辑过的按编辑时间）
 
@@ -54,6 +57,8 @@ def check_team(raw: dict[str, Any]) -> dict[str, Any]:
         "captains": list(dict.fromkeys(clean_name(n) for n in raw.get("captains") or [] if clean_name(n))),
         "members": list(dict.fromkeys(clean_name(n) for n in raw.get("members") or [] if clean_name(n))),
         "hub": list(dict.fromkeys(clean_name(n) for n in raw.get("hub") or [] if clean_name(n))),
+        "summon_chat": str(raw.get("summon_chat") or "").strip(),    # 召集小群；空着就不跟灵界三本
+        "spirit_callers": list(dict.fromkeys(clean_name(n) for n in raw.get("spirit_callers") or [] if clean_name(n))),
         "open_time": str(raw.get("open_time") or "15:20"),
         "cutoff_time": str(raw.get("cutoff_time") or "22:30"),
         "kick_strangers": bool(raw.get("kick_strangers", True)),
@@ -123,6 +128,7 @@ class Agent:
         self.last_heard = 0.0                        # 这一局最近一次有动静
         self.last_any = clock()                      # 群里最近一次来消息
         self.declined: dict[str, float] = {}         # 带队人 -> 在这之前不再跟他的召集卡
+        self.spirit = SpiritRun(self)
 
     # ---- 账本 ------------------------------------------------------------------------------
     @property
@@ -165,6 +171,8 @@ class Agent:
     # ---- 收消息 ------------------------------------------------------------------------------
     def feed(self, msg: Msg) -> None:
         """新消息、编辑过的消息、翻历史翻到的消息都从这里进来，重复的只看一次。"""
+        if msg.chat_id == self.spirit.chat_id:
+            self.spirit.hear(msg)
         if msg.chat_id not in self.chats or msg.forwarded:
             return
         key = (msg.chat_id, msg.id, hash(msg.text))
@@ -176,6 +184,7 @@ class Agent:
             self.heard.append(msg)
         if not msg.is_official:
             return
+        self.spirit.read([msg])
         run, card = self.run, gh.parse_open(msg.text)
         if (run is not None and card and card["leader"] == run["captain"] and msg.id > run["open_id"]
                 and (run["segment"] or self.clock() - run["opened_at"] > run["gather_seconds"] + self.LATE)):
@@ -309,7 +318,7 @@ class Agent:
         settled = gh.parse_settled(text)
         if settled is not None:
             listed = {*settled["rewarded"], *settled["capped"]}
-            if listed and not ours & listed:
+            if (listed or names) and not ours & (listed or set(names)):
                 return                               # 别队的结算
             gh.note_progress(run, text)
             self._settle(settled)
@@ -390,8 +399,12 @@ class Agent:
         run, week = self.run, self._week()
         if self.me in settled["capped"]:
             week["used"] = gh.WEEKLY_REWARDS
-        elif self.me in settled["rewarded"] or not settled["rewarded"]:
+        elif self.me in settled["rewarded"]:
             week["used"] = min(gh.WEEKLY_REWARDS, int(week["used"]) + 1)
+        if self.me == run["captain"] and settled.get("held") == gh.INCENSE_LIMIT:
+            week["full"] = True
+        if self.me not in settled["rewarded"] and self.me not in settled["capped"]:
+            self.log("本号修为奖励未确认，周次不作推算")
         self._day()["after"] = self.clock() + self.PARTY_GAP
         self.log(f"结算：{run['captain']} 一行 {len(run['roster'])} 人得香 {run['incense']} 支"
                  + ("，寒气满被逼出界" if settled["evicted"] else "") + f"；本号本周有奖已用 {week['used']}/{gh.WEEKLY_REWARDS}")
@@ -400,6 +413,7 @@ class Agent:
     # ---- 定时 --------------------------------------------------------------------------------
     async def tick(self) -> None:
         """每隔一两秒叫一次：补漏掉的推送、收尾过时的局、到点开局。"""
+        await self.spirit.tick()
         run = self.run
         if run is not None:
             if self.clock() - run["opened_at"] > max(self.RUN_MAX_SECONDS, run["gather_seconds"] + 6 * gh.SEGMENT_SECONDS):
@@ -413,7 +427,7 @@ class Agent:
         if self.clock() - self.last_any > self.HUSH:
             self.last_any = self.clock()
             await self.catch_up()
-        if self.run is None and self.is_captain:
+        if self.run is None and self.is_captain and not self.spirit.busy:
             await self._maybe_open()
 
     async def catch_up(self) -> None:
@@ -425,6 +439,7 @@ class Agent:
                 continue
             for msg in sorted(rows, key=lambda m: m.id):
                 self.feed(msg)
+        await self.spirit.catch_up()
 
     async def _maybe_open(self) -> None:
         day, week, now = self._day(), self._week(), self.now()
@@ -478,4 +493,4 @@ class Agent:
         doing = (f"正在打 {self.run['captain']} 的局，第 {self.run['segment']}/{gh.SEGMENTS} 段" if self.run else
                  f"每天 {self.team['open_time']} 自动开局" if self.is_captain else f"等 {'、'.join(self.team['captains'])} 开局")
         extra = "；香已满 3 支" if week["full"] else f"；今天不再开局（{day['done']}）" if day["done"] else ""
-        return f"@{self.me}（{role}）：{doing}；本周有奖已用 {week['used']}/{gh.WEEKLY_REWARDS}{extra}"
+        return f"@{self.me}（{role}）：{doing}；本周有奖已用 {week['used']}/{gh.WEEKLY_REWARDS}{extra}{self.spirit.summary()}"

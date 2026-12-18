@@ -1,10 +1,10 @@
 """广寒界·寻香：官方消息解析、按线索选去处、排队伍（纯函数）。
 
-规则取自官方指南 `.广寒界帮助`（2026-12-15 版）：三段路，每段三个去处——一处冰里封着香、一处是冰魄妖兽的巢、
+规则取自官方指南 `.广寒界帮助`（2026-12-16 版）：三段路，每段三个去处——一处冰里封着香、一处是冰魄妖兽的巢、
 一处是空的；每段先给两条真话，只有「某处闻不到香气」「某处没有爪印」两种。多人同行时香那一处要去够两人，
 单人独行一人也能破冰；去了妖兽巢的每人让全队寒气 +1，满 4 全队出界、带着已有的香走。
 
-群里面板的原文还没有实样，所以解析都按上面两句官方线索宽松认；认不出就交回给调用方，不猜。
+面板按每条线索的地名与判断解析，兼容地名后用逗号隔开判断的版式。
 
 本模块同时装进寶典和队友各自 VPS 上的协同脚本（``xiuxian_hub/squad``）：大家看同一条路段面板，用 ``party_roster`` +
 ``plan_moves`` 各自算出同一份分工。改动这两个函数或 ``choose_sites`` 的结果就要升 ``PLAN_VERSION``，并让全队一起更新。
@@ -29,7 +29,7 @@ PLAN_VERSION = 1                  # 分工算法的版本：同队各台机器�
 RUN_LEAD_MINUTES = 10             # 一局约 8 分钟：离让路时段不到这么久就不开
 # 北京时间的让路时段（分钟，跨零点的写成两段）：零点垂钓、10:00 抢开本、青元子 / 灵眼秘窟，以及每 3 小时的观星窗
 QUIET_SPANS: tuple[tuple[int, int], ...] = (
-    (-10, 41), (23 * 60 + 50, 24 * 60 + 41), (9 * 60 + 55, 10 * 60 + 13), (13 * 60 + 15, 14 * 60 + 36),
+    (-10, 41), (23 * 60 + 50, 24 * 60 + 41), (9 * 60 + 55, 10 * 60 + 13), (13 * 60 + 15, 14 * 60 + 11),
     *((hour * 60 - 9, hour * 60 + 7) for hour in range(0, 25, 3)),
 )
 
@@ -159,9 +159,19 @@ def plan_moves(roster: Iterable[str], segment: dict[str, Any], *, number: int, c
     return dict(zip(order, picks))
 
 
+def spread_moves(roster: Iterable[str], sites: Sequence[str]) -> dict[str, str]:
+    """零香分路只支持 2–3 人，按固定名单一人一处。不会回退到多人同路的寻香策略。"""
+    names = sorted({name.lstrip("@").casefold() for name in roster if name})
+    if not 2 <= len(names) <= 3 or len(sites) != 3 or len(set(sites)) != 3:
+        return {}
+    if not all(site and re.fullmatch(r"[一-鿿]{1,10}", site) for site in sites):
+        return {}
+    return dict(zip(names, sites))
+
+
 _LABEL = r"[^\s@｜|()（）<>`、，,：:；;…]{1,64}"
 _MENTION = re.compile(r"@(" + _LABEL + r")")
-_RELEVANT = re.compile(r"广寒|冰香|寒气|冰魄|闻不到|爪印|入界|出界")
+_RELEVANT = re.compile(r"广寒|冰香|寒气|冰魄|闻不到|爪印|入界|出界|站到了?界门前")
 _TITLE = re.compile(r"^(?:@\S+\s+)*[^\s【】@]{0,4}【[^】\n]+】")
 _HELP = re.compile(r"一共三段路|线索只有两种|帮助】")
 _OPEN = re.compile(r"【广寒界[^】]*】")
@@ -171,19 +181,21 @@ _CLUE = re.compile(r"(?P<scent>[闻嗅]不[到见着][^，。；;！!\n]{0,6}香
 _WINDOW = re.compile(r"(?:(\d+)\s*(?:分钟|分(?=\s*\d+\s*秒))(?:\s*(\d+)\s*秒)?|(\d+)\s*秒)")
 _COUNT = re.compile(r"[（(]\s*(\d)\s*/\s*5[^）)\n]*[）)]")
 _CHILL = (re.compile(r"寒气[^\d+＋\n]{0,8}(\d)\s*/\s*4"), re.compile(r"寒气[^\d+＋满/\n]{0,6}(\d)(?!\s*/)"))
+_FOUND = re.compile(r"(?:寻得|已得香)\s*(?:了?黑幽冰香\s*)?([0-3一二三两])(?:\s*支|(?=\s|$))")
+_RECEIPT = re.compile(r"收下\s*([0-3一二三两])\s*支\s*[（(]\s*现有\s*([0-3])\s*/\s*3\s*[）)]")
 _INCENSE_TOTAL = re.compile(
     r"(?:已得|共得|已有|累计|合计|总共|带着|带回|带出|携)[^\d\n，。]{0,10}?(?:香[^\d\n，。]{0,4}(\d|[一两二三])\s*支"
     r"|(\d|[一两二三])\s*支[^\n，。]{0,6}香|香[^\d\n，。]{0,3}[x×*]\s*(\d))")
 _INCENSE_GAIN = re.compile(r"(?:得|获|取出|采得)[^\d\n，。]{0,10}香[^\d\n，。]{0,3}(?:一|1)\s*支|(?:得|获)[^\d\n，。]{0,4}(?:一|1)\s*支[^\n，。]{0,6}香")
-_REWARD = re.compile(r"@(" + _LABEL + r")[^\n@]{0,48}?修为\s*[+＋]\s*\d")
-_REWARD_PLAIN = re.compile(r"^[\s•\-*·]*([a-zA-Z0-9_]{3,32})(?=[\s：:|｜])[^\n]*?修为\s*[+＋]\s*\d", re.M)
+_REWARD = re.compile(r"@(" + _LABEL + r")[^\n@]{0,48}?修为\s*[+＋]\s*[1-9]")
+_REWARD_PLAIN = re.compile(r"^[\s•\-*·]*([a-zA-Z0-9_]{3,32})(?=[\s：:|｜])[^\n]*?修为\s*[+＋]\s*[1-9]", re.M)
 _CAPPED_LINE = re.compile(r"@(" + _LABEL + r")[^\n@]{0,48}?(?:次数|有奖|本周)[^\n@]{0,24}(?:已满|用完|打满|领满|用尽)")
 _CAPPED_PLAIN = re.compile(
     r"^[\s•\-*·]*([a-zA-Z0-9_]{3,32})(?=[\s：:|｜])[^\n]*?(?:次数|有奖|本周)[^\n]{0,24}(?:已满|用完|打满|领满|用尽)", re.M)
-_END = re.compile(r"逼出(?:了)?(?:界|广寒)|(?:走出|离开|退出)(?:了)?广寒|出界而归|寻香(?:已?(?:结束|完成|收尾)|而归|归来|已毕)"
+_END = re.compile(r"【广寒界(?:·寻香)?】\s*出界(?:[。！!，\s]|$)|逼出(?:了)?(?:界|广寒)|(?:走出|离开|退出)(?:了)?广寒|出界而归|寻香(?:已?(?:结束|完成|收尾)|而归|归来|已毕)"
                   r"|共得黑幽冰香|共寻得|已安全退出广寒界|本次寻香结束|满载而归|空手而归|三段(?:路)?(?:已|都)?(?:走完|走尽|已尽)")
 _DISBAND = re.compile(r"散了|解散|流局|取消|无人同行|无人应召|未成行|人数不足[^\n]{0,8}散")
-_JOINED = re.compile(r"跟上了|随[^\n]{0,12}入界|已?(?:成功)?(?:入界|入队|加入)|已在(?:队|界)|已经在(?:队|界)")
+_JOINED = re.compile(r"站到了?界门前|跟上了|随[^\n]{0,12}入界|已?(?:成功)?(?:入界|入队|加入)|已在(?:队|界)|已经在(?:队|界)")
 _NOT_JOINED = re.compile(r"无法|不能|不可|不得|未能|请离|踢出|移出|来晚|来迟|(?:队伍?|人数?|席位?)已满(?![五5])|境界(?:尚|还|仍)?(?:不足|不够|不符|过低|未)")
 _KICKED = re.compile(r"已将|请离了|已请离|已被请离|请离成功|移出|踢出|请出了|离开(?:队伍|本队|小队)")
 _NOT_KICKED = re.compile(r"找不到|未找到|不在队|未加入|(?:无法|不能|不可|无需)请离|请离(?:失败|无效)|只有|仅队长|不是队长|没有权限|无权|已(?:经)?(?:出发|开始|进入)|用法|格式")
@@ -200,7 +212,7 @@ _REFUSALS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("daily_join_capped", re.compile(r"(?:今日|今天|每天|每日|本日)[^\n]{0,24}(?:同行|入界|加入|参加)[^\n]{0,12}(?:已满|用完|上限|用尽|最多)")),
     ("full", re.compile(r"队伍?已满|人(?:数)?已满|席位?已满|满员|5\s*/\s*5")),
     ("busy", re.compile(r"进行中|正在(?:寻香|召集|界中)|已有[^\n]{0,14}(?:队|局|召集)|有人在召集|还没(?:结束|散)|尚未结束|冷却|间隔|稍后|片刻")),
-    ("started", re.compile(r"已(?:经)?(?:出发|启程|开始)|来晚|来迟")),
+    ("started", re.compile(r"没有人在召集|已(?:经)?(?:出发|启程|开始)|来晚|来迟")),
     ("realm", re.compile(r"境界(?:尚|还|仍)?(?:不足|不够|不符|过低|未到|未达|未及)|半步炼虚|(?:需|须|要)[^\n]{0,10}(?:炼虚|合体)|炼虚[^\n]{0,10}(?:方可|才能|才可|以上)")),
     ("same_soul", re.compile(r"同一?主魂|不同主魂|马甲")),
 )
@@ -221,7 +233,7 @@ _RULE_CLAUSE = re.compile(
     r"|最多|稍后[^\n]{0,6}(?:出发|启程|动身)|满员[^\n]{0,6}(?:即|就|自动|立即)")
 _STATE_CLAUSE = re.compile(r"你|已|不足|不够|不符|过低|未[到达及]|尚|无法|进行中")
 _CALLING = re.compile(r"\d+\s*(?:秒|分钟|分)\s*(?:内|后)|召集|集结|招募")
-_JOINED_FIRM = re.compile(r"跟上了|随[^\n]{0,12}入界|(?:已|成功)(?:成功)?(?:入界|入队|加入)|已(?:经)?在(?:队|界)")
+_JOINED_FIRM = re.compile(r"站到了?界门前|跟上了|随[^\n]{0,12}入界|(?:已|成功)(?:成功)?(?:入界|入队|加入)|已(?:经)?在(?:队|界)")
 
 
 def _without_rules(body: str) -> str:
@@ -263,7 +275,8 @@ def parse_open(text: object) -> dict[str, Any] | None:
     # 召集卡常附规则（不同主魂、每周前 2 次有奖…），字面上会撞上拒绝词：去掉规则还像拒绝，才是被拒
     if parse_refusal(body) and (parse_refusal(_without_rules(body)) or not _CALLING.search(body)):
         return None
-    names = names_in(body)
+    # 说明里的「.请离 @道友」不是带队人。
+    names = names_in(body.split(".入界", 1)[0])
     return {"leader": names[0] if names else "", "seconds": _parse_window_seconds(body, GATHER_SECONDS)}
 
 
@@ -338,7 +351,8 @@ def parse_segment(text: object) -> dict[str, Any] | None:
             tail, number = body[header.start():], _num(header[1] or header[2])
             break
     found: list[tuple[str, str]] = []             # (线索种类, 线索句里地名那一截)
-    for clause in re.split(r"[，。；;！!\n]", tail):
+    # 「雪林一带，闻不到一丝香气」必须视作同一条线索；同行多句由判定词分隔。
+    for clause in re.split(r"[。；;！!\n]", tail):
         start = 0
         for clue in _CLUE.finditer(clause):
             found.append(("scent" if clue["scent"] else "claw", clause[start:clue.start()]))
@@ -347,6 +361,11 @@ def parse_segment(text: object) -> dict[str, Any] | None:
         return None
     subjects = {name for _, fragment in found if (name := _subject(fragment))}
     listed = _listed_sites(tail, subjects)
+    # 官方面板列出的选项优先，避免把「雪地上干干净净」一类修饰语当成地名。
+    if len(listed) != 3:
+        explicit = _listed_sites(tail, set())
+        if len(explicit) == 3 and all(any(site in frag for site in explicit) for _, frag in found):
+            listed = explicit
     sites = listed if len(listed) == 3 else list(dict.fromkeys([*listed, *sorted(subjects)]))
     if len(sites) > 3:
         sites = sorted(subjects)[:3]
@@ -371,6 +390,9 @@ def parse_chill(text: object) -> int | None:
 def parse_incense(text: object) -> tuple[int | None, int]:
     """(写明的累计支数, 这条消息里新得的支数)。"""
     body = body_of(text)
+    amounts = _FOUND.findall(body)
+    if amounts:
+        return _num(amounts[-1]), 0
     totals = [next(part for part in hit if part) for hit in _INCENSE_TOTAL.findall(body)]
     return (min(INCENSE_LIMIT, _num(totals[-1])) if totals else None), len(_INCENSE_GAIN.findall(body))
 
@@ -385,7 +407,10 @@ def parse_settled(text: object) -> dict[str, Any] | None:
               if name not in rewarded]
     if not rewarded and not _END.search(body):
         return None
-    return {"rewarded": rewarded, "capped": capped, "evicted": bool(re.search(r"逼出", body)),
+    receipt = _RECEIPT.search(body)
+    return {"rewarded": rewarded, "capped": capped,
+            "received": _num(receipt[1]) if receipt else None, "held": int(receipt[2]) if receipt else None,
+            "evicted": bool(re.search(r"逼出", body)),
             "incense": parse_incense(body)[0], "title": body.splitlines()[0][:60]}
 
 
